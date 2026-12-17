@@ -168,14 +168,14 @@ async def test_client_releases_sessions_after_calls_and_streams(
     manager = client._session_manager
     try:
         assert [await client.add(a=1, b=2), await client.add(a=2, b=3)] == [3, 5]
-        assert [item async for item in client.count(n=3)] == ["0", "1", "2"]
+        # Items can arrive merged into one chunk.
+        assert "".join([item async for item in client.count(n=3)]) == "012"
         assert manager._current is not None
         assert manager._current.in_flight == 0
         assert not manager._retired
 
         # A stream that is abandoned part-way also gives its session back.
         stream = client.count(n=5)
-        # Items can arrive merged into one chunk.
         assert (await stream.__anext__()).startswith("0")
         assert manager._current.in_flight == 1
         await stream.aclose()
