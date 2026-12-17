@@ -56,6 +56,8 @@ TpuLiteralType = Literal[
 
 class TrafficSchema(TypedDict, total=False):
     timeout: Posfloat
+    # seconds an idle keep-alive connection stays open on the service's HTTP server
+    timeout_keep_alive: Posint
     # concurrent request will be rejected if it exceeds this limit
     max_concurrency: Posint
     concurrency: Posint  # capabilty of handling concurrent request

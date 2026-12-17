@@ -143,6 +143,7 @@ For more information, see :doc:`/build-with-bentoml/runtime-environment`.
 ``traffic`` in BentoML allows you to manage how requests are handled by your Service. It includes settings for managing request concurrency and ensuring timely responses, which are helpful for optimizing the Service's responsiveness and load management. The following fields are available:
 
 - ``timeout``: The maximum time in seconds the Service waits for a response to start before returning HTTP 504. For streaming responses, only the start of the response must arrive within this time. It defaults to 60 seconds.
+- ``timeout_keep_alive``: The time in seconds the Service's HTTP server keeps an idle keep-alive connection open. Set it longer than the idle time after which clients, including the clients of Services that depend on this one, drop their pooled connections. It defaults to 5 seconds.
 - ``max_concurrency``: The hard limit on the number of requests a Service processes simultaneously, split evenly across its workers. Requests beyond the limit are rejected immediately with HTTP 429. Health check and metrics endpoints are not counted.
 - ``concurrency``: The ideal number of simultaneous requests a Service is designed to handle. This field is reserved and has no effect in open-source BentoML.
 - ``external_queue``: Whether to queue excess requests in an external request queue. This field is reserved and has no effect in open-source BentoML.
