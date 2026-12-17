@@ -175,7 +175,8 @@ async def test_client_releases_sessions_after_calls_and_streams(
 
         # A stream that is abandoned part-way also gives its session back.
         stream = client.count(n=5)
-        assert await stream.__anext__() == "0"
+        # Items can arrive merged into one chunk.
+        assert (await stream.__anext__()).startswith("0")
         assert manager._current.in_flight == 1
         await stream.aclose()
         assert manager._current.in_flight == 0
