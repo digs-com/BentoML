@@ -91,8 +91,9 @@ def get_model_preheat():
 @click.option(
     "--timeout-keep-alive",
     type=int,
-    default=5,
-    help="Close Keep-Alive connections if no new data is received within this timeout.",
+    default=None,
+    help="Close Keep-Alive connections if no new data is received within this timeout. "
+    "Defaults to the service's `traffic.timeout_keep_alive`, then to 5 seconds.",
 )
 @click.option(
     "--timeout-graceful-shutdown",
@@ -206,6 +207,14 @@ def main(
 
     asgi_app = service.to_asgi(is_main=server_context.service_type == "entry_service")
 
+    if timeout_keep_alive is None:
+        timeout_keep_alive = (
+            BentoMLContainer.config.services.get()
+            .get(service.name, {})
+            .get("traffic", {})
+            .get("timeout_keep_alive")
+        )
+
     uvicorn_extra_options: dict[str, t.Any] = {}
     if ssl_version is not None:
         uvicorn_extra_options["ssl_version"] = ssl_version
@@ -213,6 +222,8 @@ def main(
         uvicorn_extra_options["ssl_cert_reqs"] = ssl_cert_reqs
     if ssl_ciphers is not None:
         uvicorn_extra_options["ssl_ciphers"] = ssl_ciphers
+    if timeout_keep_alive is not None:
+        uvicorn_extra_options["timeout_keep_alive"] = timeout_keep_alive
 
     if psutil.WINDOWS:
         # 1. uvloop is not supported on Windows
@@ -233,7 +244,6 @@ def main(
         ssl_keyfile=ssl_keyfile,
         ssl_keyfile_password=ssl_keyfile_password,
         ssl_ca_certs=ssl_ca_certs,
-        timeout_keep_alive=timeout_keep_alive,
         timeout_graceful_shutdown=timeout_graceful_shutdown,
         server_header=False,
         **uvicorn_extra_options,
