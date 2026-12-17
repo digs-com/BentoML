@@ -89,6 +89,7 @@ _SERVICE_CONFIG = {
     s.Optional("threads"): s.And(int, ensure_larger_than_zero),
     s.Optional("traffic"): {
         "timeout": s.And(Real, ensure_larger_than_zero),
+        s.Optional("timeout_keep_alive"): s.And(int, ensure_larger_than_zero),
         s.Optional("max_concurrency"): s.Or(s.And(int, ensure_larger_than_zero), None),
         s.Optional("external_queue"): bool,
         s.Optional("concurrency"): s.Or(s.And(int, ensure_larger_than_zero), None),
