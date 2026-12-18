@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 from _bentoml_sdk.images import Image
+from _bentoml_sdk.images import _absolutize_find_links
 from _bentoml_sdk.images import _relocate_find_links
 
 
@@ -77,3 +80,69 @@ def test_relocate_find_links_rewrites_only_matching_lines() -> None:
         "--find-links ../../src/extra\n"
         "./wheels/pkg-1.0-py3-none-any.whl\n"
     )
+
+
+@pytest.mark.parametrize(
+    ("line", "expected"),
+    [
+        ("--find-links wheels", "--find-links /bento/src/wheels"),
+        ("--find-links ./wheels", "--find-links /bento/src/wheels"),
+        ("--find-links ../wheels", "--find-links /bento/wheels"),
+        ("--find-links /opt/wheels", "--find-links /opt/wheels"),
+        (
+            "--find-links https://example.com/simple",
+            "--find-links https://example.com/simple",
+        ),
+        ("--find-links ${WHEELS}", "--find-links ${WHEELS}"),
+        ("requests==2.32.0", "requests==2.32.0"),
+    ],
+)
+def test_absolutize_find_links(line: str, expected: str) -> None:
+    assert _absolutize_find_links(f"{line}\n", Path("/bento/src")) == f"{expected}\n"
+
+
+@pytest.mark.parametrize(
+    ("line", "expected"),
+    [
+        ("--find-links /bento/src/wheels", "--find-links ../../src/wheels"),
+        ("--find-links /bento/src", "--find-links ../../src"),
+        ("--find-links /bento/src/a/../wheels", "--find-links ../../src/wheels"),
+        ("--find-links /bento/wheels", "--find-links /bento/wheels"),
+        ("--find-links /opt/wheels", "--find-links /opt/wheels"),
+    ],
+)
+def test_relocate_find_links_maps_absolute_paths_under_src(
+    line: str, expected: str
+) -> None:
+    assert _relocate_find_links(f"{line}\n", Path("/bento/src")) == f"{expected}\n"
+
+
+def test_locked_requirements_compile_with_absolute_find_links(
+    tmp_path, monkeypatch
+) -> None:
+    (tmp_path / "src" / "wheels").mkdir(parents=True)
+    compiled_input = []
+
+    def fake_compile(cmd, **kwargs):
+        requirements_in = Path(cmd[cmd.index("compile") + 1])
+        compiled_input.append(requirements_in.read_text())
+        output = next(arg for arg in cmd if arg.startswith("--output-file="))
+        # uv emits the find-links path as it was given.
+        Path(output.removeprefix("--output-file=")).write_text(
+            f"--index-url https://pypi.org/simple\n--find-links {tmp_path / 'src' / 'wheels'}\n"
+        )
+
+    monkeypatch.setattr("_bentoml_sdk.images.subprocess.check_call", fake_compile)
+    image = Image()
+    image.python_packages(
+        "bentoml @ https://example.com/bentoml-1.0-py3-none-any.whl",
+        "--find-links wheels",
+    )
+
+    frozen = image._freeze_python_requirements(tmp_path)
+
+    assert (
+        f"--find-links {tmp_path / 'src' / 'wheels'}" in compiled_input[0].splitlines()
+    )
+    assert "--find-links ../../src/wheels" in frozen.splitlines()
+    assert "wheels" in image.build_include_paths

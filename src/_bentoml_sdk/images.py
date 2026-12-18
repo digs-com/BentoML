@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 import platform
 import posixpath
 import re
@@ -44,25 +45,49 @@ DEFAULT_PYTHON_VERSION = f"{sys.version_info.major}.{sys.version_info.minor}"
 _FIND_LINKS_LINE = re.compile(r"(?:--find-links|-f)(?:\s+|=)(\S+)")
 
 
-def _relocate_find_links(requirements: str) -> str:
-    """Rewrite relative ``--find-links`` paths to be relative to ``env/python``.
-
-    The bentofile's paths are relative to the bento's ``src`` directory, but the
-    requirements file is installed from ``env/python``, and uv 0.13 and later resolve a
-    relative ``--find-links`` against the requirements file's directory.
-    """
+def _map_find_links(requirements: str, rewrite: t.Callable[[str], str]) -> str:
     lines = []
     for line in requirements.splitlines():
         match = _FIND_LINKS_LINE.fullmatch(line.strip())
-        if (
-            match
-            and "://" not in match[1]
-            and not posixpath.isabs(match[1])
-            and not match[1].startswith(("$", "~"))
-        ):
-            line = f"--find-links {posixpath.normpath(posixpath.join('../../src', match[1]))}"
+        if match and "://" not in match[1] and not match[1].startswith(("$", "~")):
+            line = f"--find-links {rewrite(match[1])}"
         lines.append(line)
     return "\n".join(lines) + "\n"
+
+
+def _absolutize_find_links(requirements: str, src_dir: Path) -> str:
+    """Make relative ``--find-links`` paths absolute.
+
+    The bentofile's paths are relative to the bento's ``src`` directory. uv 0.13 and
+    later resolve a relative ``--find-links`` in a requirements file against the file's
+    own directory, and earlier versions against the working directory; an absolute path
+    is read the same way by both.
+    """
+    return _map_find_links(
+        requirements,
+        lambda path: os.path.normpath(src_dir / path),
+    )
+
+
+def _relocate_find_links(requirements: str, src_dir: Path | None = None) -> str:
+    """Rewrite ``--find-links`` paths in ``src`` to be relative to ``env/python``.
+
+    The requirements file is installed from ``env/python`` and uv 0.13 and later
+    resolve a relative ``--find-links`` against the file's directory. Relative paths
+    are relative to ``src``, as are absolute paths under ``src_dir``.
+    """
+
+    def rewrite(path: str) -> str:
+        if posixpath.isabs(path) or Path(path).is_absolute():
+            if src_dir is None:
+                return path
+            try:
+                path = Path(path).relative_to(src_dir).as_posix()
+            except ValueError:
+                return path
+        return posixpath.normpath(posixpath.join("../../src", path))
+
+    return _map_find_links(requirements, rewrite)
 
 
 @attrs.define
@@ -325,6 +350,9 @@ class Image:
                 _relocate_find_links(requirements_out.read_text())
             )
             return requirements_out.read_text()
+        requirements_in.write_text(
+            _absolutize_find_links(requirements_in.read_text(), bento_fs / "src")
+        )
         lock_args = [
             str(requirements_in),
             "--no-header",
@@ -366,7 +394,9 @@ class Image:
         PythonOptions.fix_dep_urls(
             str(requirements_out), str(src_wheels), self.pack_git_packages
         )
-        requirements_out.write_text(_relocate_find_links(requirements_out.read_text()))
+        requirements_out.write_text(
+            _relocate_find_links(requirements_out.read_text(), bento_fs / "src")
+        )
         if src_wheels.is_dir():
             self.build_include("wheels")
         return requirements_out.read_text()
