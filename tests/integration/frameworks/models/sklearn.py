@@ -43,7 +43,7 @@ random_forest_classifier = FrameworkTestModel(
             "predict": {"batchable": False},
         }
     },
-    model=RandomForestClassifier().fit(X, y),
+    model=RandomForestClassifier(random_state=0).fit(X, y),
     configurations=[
         Config(
             test_inputs={
