@@ -304,7 +304,11 @@ class Image:
         src_wheels = bento_fs / "src/wheels"
 
         with requirements_in.open("w") as f:
-            f.write(requirements_file.dumps(preserve_one_empty_line=True))
+            f.write(
+                _relocate_find_links(
+                    requirements_file.dumps(preserve_one_empty_line=True)
+                )
+            )
             if not has_bentoml_req:
                 sdist_name = build_bentoml_sdist(str(src_wheels))
                 bento_req = get_bentoml_requirement()
@@ -315,7 +319,6 @@ class Image:
                     f.write(f"{bento_req}\n")
                 elif sdist_name is not None:
                     f.write(f"./wheels/{sdist_name}\n")
-        requirements_in.write_text(_relocate_find_links(requirements_in.read_text()))
         if not self.lock_python_packages:
             requirements_out.parent.mkdir(parents=True, exist_ok=True)
             requirements_out.write_text(requirements_in.read_text())
