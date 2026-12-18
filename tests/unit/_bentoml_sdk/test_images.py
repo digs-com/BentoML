@@ -24,6 +24,9 @@ def test_image_system_packages_are_shell_quoted() -> None:
         ("--find-links ./wheels", "--find-links ../../src/wheels"),
         ("--find-links=wheels/extra", "--find-links ../../src/wheels/extra"),
         ("-f wheels", "--find-links ../../src/wheels"),
+        ("--find-links ../wheels", "--find-links ../../wheels"),
+        ("--find-links ${WHEELS}", "--find-links ${WHEELS}"),
+        ("--find-links ~/wheels", "--find-links ~/wheels"),
         ("--find-links /opt/wheels", "--find-links /opt/wheels"),
         (
             "--find-links https://example.com/simple",
@@ -54,3 +57,23 @@ def test_frozen_requirements_find_links_are_relative_to_env_python(tmp_path) -> 
     assert "--find-links ../../src/wheels" in frozen.splitlines()
     assert "--find-links wheels" not in frozen.splitlines()
     assert (bento_fs / "env/python/requirements.txt").read_text() == frozen
+
+
+def test_relocate_find_links_rewrites_only_matching_lines() -> None:
+    requirements = (
+        "--index-url https://pypi.org/simple\n"
+        "--find-links wheels\n"
+        "\n"
+        "requests==2.32.0\n"
+        "-f extra\n"
+        "./wheels/pkg-1.0-py3-none-any.whl\n"
+    )
+
+    assert _relocate_find_links(requirements) == (
+        "--index-url https://pypi.org/simple\n"
+        "--find-links ../../src/wheels\n"
+        "\n"
+        "requests==2.32.0\n"
+        "--find-links ../../src/extra\n"
+        "./wheels/pkg-1.0-py3-none-any.whl\n"
+    )

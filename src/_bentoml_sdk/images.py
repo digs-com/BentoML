@@ -54,7 +54,12 @@ def _relocate_find_links(requirements: str) -> str:
     lines = []
     for line in requirements.splitlines():
         match = _FIND_LINKS_LINE.fullmatch(line.strip())
-        if match and "://" not in match[1] and not posixpath.isabs(match[1]):
+        if (
+            match
+            and "://" not in match[1]
+            and not posixpath.isabs(match[1])
+            and not match[1].startswith(("$", "~"))
+        ):
             line = f"--find-links {posixpath.normpath(posixpath.join('../../src', match[1]))}"
         lines.append(line)
     return "\n".join(lines) + "\n"
