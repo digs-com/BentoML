@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import pytest
+
 from _bentoml_sdk.images import Image
+from _bentoml_sdk.images import _relocate_find_links
 
 
 def test_image_system_packages_are_shell_quoted() -> None:
@@ -12,3 +15,42 @@ def test_image_system_packages_are_shell_quoted() -> None:
         "apt-get install -q -y -o Dpkg::Options::=--force-confdef "
         "libpq-dev 'package name' 'foo$(touch /tmp/pwned)'"
     )
+
+
+@pytest.mark.parametrize(
+    ("line", "expected"),
+    [
+        ("--find-links wheels", "--find-links ../../src/wheels"),
+        ("--find-links ./wheels", "--find-links ../../src/wheels"),
+        ("--find-links=wheels/extra", "--find-links ../../src/wheels/extra"),
+        ("-f wheels", "--find-links ../../src/wheels"),
+        ("--find-links /opt/wheels", "--find-links /opt/wheels"),
+        (
+            "--find-links https://example.com/simple",
+            "--find-links https://example.com/simple",
+        ),
+        ("--find-links file:///opt/wheels", "--find-links file:///opt/wheels"),
+        ("--index-url https://pypi.org/simple", "--index-url https://pypi.org/simple"),
+        ("./wheels/pkg-1.0-py3-none-any.whl", "./wheels/pkg-1.0-py3-none-any.whl"),
+        ("requests==2.32.0", "requests==2.32.0"),
+    ],
+)
+def test_relocate_find_links(line: str, expected: str) -> None:
+    assert _relocate_find_links(f"{line}\n") == f"{expected}\n"
+
+
+def test_frozen_requirements_find_links_are_relative_to_env_python(tmp_path) -> None:
+    bento_fs = tmp_path
+    (bento_fs / "src" / "wheels").mkdir(parents=True)
+    image = Image(lock_python_packages=False)
+    image.python_packages(
+        "bentoml @ https://example.com/bentoml-1.0-py3-none-any.whl",
+        "--find-links wheels",
+        "requests==2.32.0",
+    )
+
+    frozen = image._freeze_python_requirements(bento_fs)
+
+    assert "--find-links ../../src/wheels" in frozen.splitlines()
+    assert "--find-links wheels" not in frozen.splitlines()
+    assert (bento_fs / "env/python/requirements.txt").read_text() == frozen
