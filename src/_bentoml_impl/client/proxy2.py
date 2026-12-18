@@ -10,6 +10,7 @@ import os
 import pathlib
 import tempfile
 import time
+import contextlib
 import typing as t
 from functools import cached_property
 from http import HTTPStatus
@@ -58,7 +59,26 @@ async def map_exception(resp: aiohttp.ClientResponse) -> BentoMLException:
     return exc(await resp.text(), error_code=status)
 
 
+class _SessionHandle:
+    """An aiohttp session and the number of requests using it."""
+
+    __slots__ = ("created_at", "in_flight", "request_count", "retired", "session")
+
+    def __init__(self, session: aiohttp.ClientSession) -> None:
+        self.session = session
+        self.created_at = time.monotonic()
+        self.request_count = 0
+        self.in_flight = 0
+        self.retired = False
+
+
 class SessionManager:
+    """Hands out aiohttp sessions and replaces them after ``max_age`` seconds or
+    ``max_requests`` requests.
+
+    A replaced session is closed only after the requests using it have finished.
+    """
+
     def __init__(
         self,
         url: str,
@@ -71,9 +91,8 @@ class SessionManager:
         self.max_age = max_age
         self.max_requests = max_requests
 
-        self._session: aiohttp.ClientSession | None = None
-        self._created_at = 0.0
-        self._request_count = 0
+        self._current: _SessionHandle | None = None
+        self._retired: set[_SessionHandle] = set()
 
         # Store config for _make_session
         self._app = app
@@ -110,27 +129,85 @@ class SessionManager:
             connector=connector,
         )
 
-    def _should_refresh(self) -> bool:
-        if (time.monotonic() - self._created_at) > self.max_age:
+    def _should_refresh(self, handle: _SessionHandle) -> bool:
+        if (time.monotonic() - handle.created_at) > self.max_age:
             return True
-        if self._request_count > self.max_requests:
+        if handle.request_count > self.max_requests:
             return True
         return False
 
-    async def get_session(self) -> aiohttp.ClientSession:
-        if self._session is None or self._should_refresh():
-            if self._session is not None:
-                await self._session.close()
-            self._session = self._make_client()
-            self._created_at = time.monotonic()
-            self._request_count = 0
-        self._request_count += 1
-        return self._session
+    def _checkout(self) -> tuple[_SessionHandle, _SessionHandle | None]:
+        """Pick the session for a new request.
+
+        Returns the session and, when the previous session was replaced and has
+        no requests left, that session so the caller can close it.
+        """
+        current = self._current
+        drained: _SessionHandle | None = None
+        if current is None or self._should_refresh(current):
+            if current is not None:
+                current.retired = True
+                self._retired.add(current)
+                if current.in_flight == 0:
+                    drained = current
+            current = self._current = _SessionHandle(self._make_client())
+        current.request_count += 1
+        current.in_flight += 1
+        return current, drained
+
+    async def _release(self, handle: _SessionHandle) -> None:
+        handle.in_flight -= 1
+        if handle.retired and handle.in_flight == 0:
+            # Tracked until closed, so close() still reaches it if this is cancelled.
+            await handle.session.close()
+            self._retired.discard(handle)
+
+    @contextlib.asynccontextmanager
+    async def lease(self) -> t.AsyncIterator[aiohttp.ClientSession]:
+        """Use a session for the duration of one request, including reading its response."""
+        handle, drained = self._checkout()
+        try:
+            if drained is not None:
+                await drained.session.close()
+                self._retired.discard(drained)
+            yield handle.session
+        finally:
+            await self._release(handle)
+
+    @contextlib.asynccontextmanager
+    async def request(
+        self, method: str, url: str, **kwargs: t.Any
+    ) -> t.AsyncIterator[aiohttp.ClientResponse]:
+        async with (
+            self.lease() as client,
+            client.request(method, url, **kwargs) as resp,
+        ):
+            yield resp
 
     async def close(self) -> None:
-        if self._session is not None:
-            await self._session.close()
-            self._session = None
+        if self._current is not None:
+            self._retired.add(self._current)
+            self._current = None
+        errors: list[Exception] = []
+        for handle in list(self._retired):
+            try:
+                await handle.session.close()
+            except Exception as exc:  # noqa: BLE001 - close the remaining sessions first
+                errors.append(exc)
+            self._retired.discard(handle)
+        if errors:
+            raise errors[0]
+
+
+async def _release_when_done(
+    stream: t.AsyncGenerator[t.Any, None], leases: contextlib.AsyncExitStack
+) -> t.AsyncGenerator[t.Any, None]:
+    """Yield from ``stream`` and release its session lease when it ends."""
+    try:
+        async for item in stream:
+            yield item
+    finally:
+        await leases.aclose()
 
 
 @attr.define(slots=False)
@@ -263,8 +340,7 @@ class AsyncClient(AbstractClient):
             await self.wait_until_server_ready(self.server_ready_timeout)
         if self.service is None:
             schema_url = urljoin(self.url, "/schema.json")
-            client = await self._session_manager.get_session()
-            async with client.get("/schema.json") as resp:
+            async with self._session_manager.request("GET", "/schema.json") as resp:
                 if not resp.ok:
                     raise BentoMLException(f"Failed to fetch schema from {schema_url}")
                 for route in (await resp.json())["routes"]:
@@ -284,10 +360,11 @@ class AsyncClient(AbstractClient):
             timeout = self.timeout
         end = time.monotonic() + timeout
         while (current := time.monotonic()) < end:
-            client = await self._session_manager.get_session()
             try:
-                async with client.get(
-                    self._readyz_endpoint, timeout=aiohttp.ClientTimeout(end - current)
+                async with self._session_manager.request(
+                    "GET",
+                    self._readyz_endpoint,
+                    timeout=aiohttp.ClientTimeout(end - current),
                 ) as resp:
                     if resp.status == 200:
                         return
@@ -296,13 +373,13 @@ class AsyncClient(AbstractClient):
         raise ServiceUnavailable(f"Server is not ready after {timeout} seconds")
 
     async def is_ready(self, timeout: int | None = None) -> bool:
-        client = await self._session_manager.get_session()
         try:
-            resp = await client.get(
+            async with self._session_manager.request(
+                "GET",
                 self._readyz_endpoint,
                 timeout=aiohttp.ClientTimeout(timeout) if timeout else None,
-            )
-            return resp.status == 200
+            ) as resp:
+                return resp.status == 200
         except aiohttp.ServerTimeoutError:
             logger.warning("Timed out waiting for runner to be ready")
             return False
@@ -317,18 +394,19 @@ class AsyncClient(AbstractClient):
     async def _submit(
         self, __endpoint: ClientEndpoint, /, *args: t.Any, **kwargs: t.Any
     ) -> AsyncTask:
-        client = await self._session_manager.get_session()
         try:
             headers = CIMultiDict[str]()
             body = self._build_payload(__endpoint, args, kwargs, headers)
             url = f"{__endpoint.route}/submit"
-            async with client.post(url, data=body, headers=headers) as resp:
+            async with self._session_manager.request(
+                "POST", url, data=body, headers=headers
+            ) as resp:
                 if not resp.ok:
                     raise BentoMLException(
                         f"Error making request: {resp.status}: {await resp.text()}",
                         error_code=HTTPStatus(resp.status),
                     )
-            data = await resp.json()
+                data = await resp.json()
             return AsyncTask(data["task_id"], __endpoint, self)
         finally:
             self._file_manager.close()
@@ -338,8 +416,11 @@ class AsyncClient(AbstractClient):
     ) -> t.AsyncGenerator[t.Any, None]:
         resp = await self._call(endpoint, args, kwargs)
         assert inspect.isasyncgen(resp)
-        async for data in resp:
-            yield data
+        try:
+            async for data in resp:
+                yield data
+        finally:
+            await resp.aclose()
 
     async def _call(
         self,
@@ -349,22 +430,28 @@ class AsyncClient(AbstractClient):
         *,
         headers: t.Mapping[str, str] | None = None,
     ) -> t.Any:
-        client = await self._session_manager.get_session()
-        try:
-            headers = CIMultiDict({"Content-Type": self.media_type, **(headers or {})})
-            body = self._build_payload(endpoint, args, kwargs, headers)
-            resp = await client.post(endpoint.route, data=body, headers=headers)
-            if not resp.ok:
-                raise await map_exception(resp)
-            if endpoint.stream_output:
-                return self._parse_stream_response(endpoint, resp)
-            elif endpoint.output.get("type") == "file":
-                # file responses are always raw binaries whatever the serde is
-                return await self._parse_file_response(endpoint, resp)
-            else:
-                return await self._parse_response(endpoint, resp)
-        finally:
-            self._file_manager.close()
+        async with contextlib.AsyncExitStack() as leases:
+            client = await leases.enter_async_context(self._session_manager.lease())
+            try:
+                headers = CIMultiDict(
+                    {"Content-Type": self.media_type, **(headers or {})}
+                )
+                body = self._build_payload(endpoint, args, kwargs, headers)
+                resp = await client.post(endpoint.route, data=body, headers=headers)
+                if not resp.ok:
+                    raise await map_exception(resp)
+                if endpoint.stream_output:
+                    # The stream keeps the lease until it has been consumed.
+                    return _release_when_done(
+                        self._parse_stream_response(endpoint, resp), leases.pop_all()
+                    )
+                elif endpoint.output.get("type") == "file":
+                    # file responses are always raw binaries whatever the serde is
+                    return await self._parse_file_response(endpoint, resp)
+                else:
+                    return await self._parse_response(endpoint, resp)
+            finally:
+                self._file_manager.close()
 
     # ==========================
     # Request builders
@@ -570,9 +657,8 @@ class AsyncClient(AbstractClient):
     async def _get_task_status(
         self, __endpoint: ClientEndpoint, /, task_id: str
     ) -> ResultStatus:
-        client = await self._session_manager.get_session()
-        async with client.get(
-            f"{__endpoint.route}/status", params={"task_id": task_id}
+        async with self._session_manager.request(
+            "GET", f"{__endpoint.route}/status", params={"task_id": task_id}
         ) as resp:
             if not resp.ok:
                 raise await map_exception(resp)
@@ -580,9 +666,8 @@ class AsyncClient(AbstractClient):
             return ResultStatus(data["status"])
 
     async def _cancel_task(self, __endpoint: ClientEndpoint, /, task_id: str) -> None:
-        client = await self._session_manager.get_session()
-        async with client.put(
-            f"{__endpoint.route}/cancel", params={"task_id": task_id}
+        async with self._session_manager.request(
+            "PUT", f"{__endpoint.route}/cancel", params={"task_id": task_id}
         ) as resp:
             if not resp.ok:
                 raise await map_exception(resp)
@@ -590,9 +675,8 @@ class AsyncClient(AbstractClient):
     async def _retry_task(
         self, __endpoint: ClientEndpoint, /, task_id: str
     ) -> AsyncTask:
-        client = await self._session_manager.get_session()
-        async with client.post(
-            f"{__endpoint.route}/retry", params={"task_id": task_id}
+        async with self._session_manager.request(
+            "POST", f"{__endpoint.route}/retry", params={"task_id": task_id}
         ) as resp:
             if not resp.ok:
                 raise await map_exception(resp)
@@ -602,9 +686,8 @@ class AsyncClient(AbstractClient):
     async def _get_task_result(
         self, __endpoint: ClientEndpoint, /, task_id: str
     ) -> t.Any:
-        client = await self._session_manager.get_session()
-        async with client.get(
-            f"{__endpoint.route}/get", params={"task_id": task_id}
+        async with self._session_manager.request(
+            "GET", f"{__endpoint.route}/get", params={"task_id": task_id}
         ) as resp:
             if not resp.ok:
                 raise await map_exception(resp)
