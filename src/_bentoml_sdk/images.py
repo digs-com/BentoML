@@ -3,6 +3,8 @@ from __future__ import annotations
 import hashlib
 import logging
 import platform
+import posixpath
+import re
 import shlex
 import shutil
 import subprocess
@@ -38,6 +40,29 @@ else:
 logger = logging.getLogger("bentoml.build")
 
 DEFAULT_PYTHON_VERSION = f"{sys.version_info.major}.{sys.version_info.minor}"
+
+_FIND_LINKS_LINE = re.compile(r"(?:--find-links|-f)(?:\s+|=)(\S+)")
+
+
+def _relocate_find_links(requirements: str) -> str:
+    """Rewrite relative ``--find-links`` paths to be relative to ``env/python``.
+
+    The bentofile's paths are relative to the bento's ``src`` directory, but the
+    requirements file is installed from ``env/python``, and uv 0.13 and later resolve a
+    relative ``--find-links`` against the requirements file's directory.
+    """
+    lines = []
+    for line in requirements.splitlines():
+        match = _FIND_LINKS_LINE.fullmatch(line.strip())
+        if (
+            match
+            and "://" not in match[1]
+            and not posixpath.isabs(match[1])
+            and not match[1].startswith(("$", "~"))
+        ):
+            line = f"--find-links {posixpath.normpath(posixpath.join('../../src', match[1]))}"
+        lines.append(line)
+    return "\n".join(lines) + "\n"
 
 
 @attrs.define
@@ -296,6 +321,9 @@ class Image:
             PythonOptions.fix_dep_urls(
                 str(requirements_out), str(src_wheels), self.pack_git_packages
             )
+            requirements_out.write_text(
+                _relocate_find_links(requirements_out.read_text())
+            )
             return requirements_out.read_text()
         lock_args = [
             str(requirements_in),
@@ -338,6 +366,7 @@ class Image:
         PythonOptions.fix_dep_urls(
             str(requirements_out), str(src_wheels), self.pack_git_packages
         )
+        requirements_out.write_text(_relocate_find_links(requirements_out.read_text()))
         if src_wheels.is_dir():
             self.build_include("wheels")
         return requirements_out.read_text()
