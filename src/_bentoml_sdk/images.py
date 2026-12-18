@@ -3,6 +3,8 @@ from __future__ import annotations
 import hashlib
 import logging
 import platform
+import posixpath
+import re
 import shlex
 import shutil
 import subprocess
@@ -38,6 +40,29 @@ else:
 logger = logging.getLogger("bentoml.build")
 
 DEFAULT_PYTHON_VERSION = f"{sys.version_info.major}.{sys.version_info.minor}"
+
+_FIND_LINKS_LINE = re.compile(r"(?:--find-links|-f)(?:\s+|=)(\S+)")
+
+
+def _relocate_find_links(requirements: str) -> str:
+    """Rewrite relative ``--find-links`` paths to be relative to ``env/python``.
+
+    The bentofile's paths are relative to the bento's ``src`` directory, but uv 0.13
+    and later resolve a relative ``--find-links`` against the requirements file's
+    directory, and the requirements files live in ``env/python``.
+    """
+    lines = []
+    for line in requirements.splitlines():
+        match = _FIND_LINKS_LINE.fullmatch(line.strip())
+        if (
+            match
+            and "://" not in match[1]
+            and not posixpath.isabs(match[1])
+            and not match[1].startswith(("$", "~"))
+        ):
+            line = f"--find-links {posixpath.normpath(posixpath.join('../../src', match[1]))}"
+        lines.append(line)
+    return "\n".join(lines) + "\n"
 
 
 @attrs.define
@@ -279,7 +304,11 @@ class Image:
         src_wheels = bento_fs / "src/wheels"
 
         with requirements_in.open("w") as f:
-            f.write(requirements_file.dumps(preserve_one_empty_line=True))
+            f.write(
+                _relocate_find_links(
+                    requirements_file.dumps(preserve_one_empty_line=True)
+                )
+            )
             if not has_bentoml_req:
                 sdist_name = build_bentoml_sdist(str(src_wheels))
                 bento_req = get_bentoml_requirement()
